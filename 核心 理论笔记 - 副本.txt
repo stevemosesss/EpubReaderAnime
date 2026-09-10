@@ -1,0 +1,225 @@
+文件的标签声明命名空间 用于xml标准的解读 
+# 命名空间用于避免标签冲突的机制，它定义在 XML 文档的根元素或标签上， 用于在解析时区分标签含义
+ <html xmlns="http://www.w3.org/1999/xhtml">
+   <head><title>我的书</title></head>
+ </html>
+ 以NCX 文件为例 → 它的根标签声明了 xmlns="http://www.daisy.org/z3986/2005/ncx" → 所以是 ncx 命名空间；
+ （如 <title> 在 DC 中是书名，在 XHTML 中是章节标题）。
+ 先读 META-INF/container.xml → 找到 rootfile（指向 OEBPS/content.opf）；
+ 解析 content.opf：
+ 用 manifest 找到所有资源文件（如 ch1.xhtml, image.jpg）；
+ 用 spine 确定阅读顺序；
+用 metadata（带 dc 命名空间）提取书名、作者等；
+ 根据w3文档
+核心规则：URI 就是被当作普通字符串来比较的——只有当两个字符串的字符序列完全相同时，才算同一个命名空间。 比较是区分大小写的，并且不做任何 %-转义的编码或解码。
+
+由此产生一个后果：有些 URI 字符串不同，但在网络访问时其实指向同一个资源示例 1： 下面三个 URI 虽然访问的是同一个网站，但因为大小写不同，它们是三个不同的命名空间：
+http://www.example.org/wine
+http://www.Example.org/wine
+http://www.example.org/Wine
+示例 2： 下面三个 URI 也是三个不同的命名空间（~ 转义成 %7E、%7e 后，字符串不一样）：
+http://www.example.org/~wilbur
+http://www.example.org/%7ewilbur
+http://www.example.org/%7Ewilbur
+结论： 由于“访问时等价但写法不同”的 URI 容易造成混淆，规范强烈不建议在命名空间名中使用 %-转义字符。
+
+一句话总结
+命名空间 URI 只是个“身份证编号”，浏览器/解析器从不联网去访问它，比较时就是逐字符比字符串——差一个字母大小写就是不同的命名空间
+
+
+# ebooklib 库（Python 专门处理 EPUB 文件的库）
+
+ebooklib 是 Python 生态中专门用于读写 EPUB 电子书的库，它把“解压 zip + 解析 XML 命名空间 + 整理资源”这套繁琐工作封装成了简洁的 API。
+本项目的核心解析工作全部依赖它完成：
+
+核心 API 速查：
+  epub.read_epub(filepath)          一键拆包：解压 epub zip，自动按 EPUB 标准解析 container.xml → OPF → NCX
+  book.get_metadata('DC', 'title')  从 OPF 的 metadata 区取元数据（书名/作者/简介），DC 即 Dublin Core 命名空间
+  book.get_items()                  返回包内所有资源（xhtml 正文 / 图片 / ncx 目录 / css 等），按类型区分
+  item.get_type()                   资源类型常量：1=图片(ITEM_IMAGE)，9=正文文档(ITEM_DOCUMENT)
+  book.toc                          统一后的目录结构（EPUB2 的 ncx 和 EPUB3 的 nav.xhtml 都被它抽象成同一种对象）
+  item.get_name() / get_content()   取资源的包内路径名 / 二进制内容
+
+命名空间与定位文件的关系：
+  ebooklib 解析时依据 EPUB 标准自动识别 5 种命名空间，分别定位不同文件资源的根标签：
+    dc 命名空间   → content.opf 的 metadata（书名/作者）
+    epub(opf) 命名空间 → content.opf 的 manifest（资源清单）/ spine（阅读顺序）
+    ncx 命名空间  → toc.ncx 的 navPoint（目录树）
+    xhtml 命名空间 → ch1.xhtml 等正文文档
+    content 命名空间 → RSS 遗留兼容（防御性声明）
+
+一句话：ebooklib 把“按 EPUB 标准拆包+按命名空间取数据”的体力活全包了，开发者只需按类型取资源、按命名空间取字段即可。
+
+
+flask框架
+Flask 解析 EPUB
+
+Flask 存在的基石。: Python Web 世界有一个核心约定叫 WSGI（Web Server Gateway Interface）
+浏览器 ──▶ Nginx/浏览器直连 ──▶ WSGI服务器(uWSGI/Gunicorn) ──▶ Flask应用 ──▶ 你的代码
+
+# Flask 的本质就是一个功能强大的 application，它做了三件你不用自己做的事：
+
+组件                        提供者                职责
+Flask（应用层）               Flask 库            路由、上下文、请求/响应封装、模板渲染
+Werkzeug（服务器+工具层）       Flask 作者写的库    HTTP 解析、开发服务器、路由匹配算法、工具函数
+Jinja2（模板引擎）                同作者           把 Python 数据填进 HTML 模板
+
+
+把 environ 解析成好用的 request 对象；
+根据请求路径自动调用你注册的函数；
+把你的返回值自动包装成合法的 HTTP 响应。
+
+在 app.py 导入库语句from flask import (Flask, render_template, jsonify, request,send_from_directory, abort, redirect, url_for)
+
+还有第21行 app基本请求
+app = Flask(__name__, template_folder='templates', static_folder='static')
+app.jinja_env.charset = 'utf-8'
+app.config['MAX_CONTENT_LENGTH'] = 100 * 1024 * 1024  # 单文件上传上限 100MB
+ 
+ 通过@app.route('/') 注册一个路由，当浏览器访问 / 这个路径时，会调用 index 函数。
+@app.route('/')
+def index():
+    return render_template('index.html')
+    比如@app.route('/read/<int:book_id>')
+    @app.route('/api/books/<int:book_id>/toc')等等
+
+# Jinja2 模板引擎的机制：
+
+编译：把模板解析成语法树，再编译成 Python 代码；
+渲染：传入变量（如 title='三体'），执行代码，拼出最终 HTML 字符串；
+安全：默认对 {{ }} 中的内容做 HTML 转义，防止 XSS 攻击（<script> 变成 &lt;script&gt;）。
+
+# Flask 使用静态服务加载 CSS
+
+浏览器打开页面时，HTML 里只写了一句（shelf.html:83）：
+<link rel="stylesheet" href="{{ url_for('static', filename='css/shelf.css') }}">
+渲染后变成 href="/static/css/shelf.css"。浏览器会再发一个 HTTP 请求去拿这个文件，Flask 收到请求后从磁盘上的 static/css/shelf.css 读文件、按 CSS 的 MIME 类型返回——这个"把磁盘文件通过 HTTP 发出去"的能力就叫静态文件服务。
+
+一、Flask 怎么跑通的？（零基础版）
+先建立三个比喻
+浏览器	来餐厅的客人
+Flask	前台服务员：客人点什么菜（访问什么网址），就转给对应的厨师
+@app.route	每道菜的工号牌：网址 / 找 shelf()，网址 /api/upload 找 api_upload()
+数据库	后厨的账本：记着有哪些书、每本书几章
+
+"跑通”：浏览器发请求 → Flask 按网址分派给函数 → 函数干活 → 返回结果。 循环往复。
+
+对话流程图
+sequenceDiagram
+    participant B as 浏览器（客人）
+    participant F as Flask（前台）
+    participant D as SQLite（账本）
+
+    B->>F: 1. 访问 / （打开书架页）
+    F->>D: 2. SELECT * FROM books
+    D-->>F: 3. 返回所有书的记录
+    F-->>B: 4. 渲染 shelf.html → 完整网页
+
+    B->>F: 5. 用户选了 book.epub 点上传（POST /api/upload）
+    F->>F: 6. 文件存进 uploads/ → 拆包解析 → 写入数据库
+    F-->>B: 7. 返回 JSON {"status":"ok","book_id":3}
+
+    B->>F: 8. 访问 /read/3 （看书）
+    F-->>B: 9. reader.html + 章节 HTML + 图片
+
+
+# Flask 按网址分派给函数 @app.route() “匹配分发”。
+浏览器发请求访问 /api/books/3/toc 时，Flask 会根据 @app.route('/api/books/<int:book_id>/toc') 找到 api_books_toc 函数，调用它。
+
+你说“每点击一次不同的书、或返回书架，进行一次请求”——✅ 完全正确。这正是 HTTP 无状态、一问一答 的体现。补充完整链路是：
+
+点击"书"封面
+   ↓
+① GET /read/1          → Flask 解析 EPUB → 返回 book.html（阅读页骨架）
+   ↓
+浏览器解析 HTML，发现缺资源，自动再发请求：
+② GET /static/css/book.css    → 返回样式表
+③ GET /cover/1.jpg            → 返回封面图
+④ GET /chapter/ch1            → 返回第一章 XHTML 正文
+   ↓
+点击"第二章"
+⑤ GET /chapter/ch2            → 又一次完整请求
+   ↓
+点击"返回书架"
+⑥ GET /                       → 重新渲染书架页
+关键认知：一次“打开一本书”其实是浏览器自动发起的一串请求，而不是一个请求——浏览器拿到 HTML 后会自动追加加载里面引用的 CSS/图片/JS，你不用手动控制。
+
+Flask 每次解析 EPUB 时，定位资源靠的是固定入口链 container，不是直接扫描目录：
+上传文件入库的流程
+用户把 book.epub 传到网页
+   ↓
+① 接收文件（api_upload）
+   先安检：是 .epub 吗？没传文件吗？→ 有问题就退回（400）
+   通过 → 存到 uploads/ 文件夹（仓库）
+   ↓
+② 拆包（epub.read_epub）
+   epub 本质是个 zip 压缩包 → 一次性拆开，里面是：
+   章节网页 xhtml + 图片 + 目录 ncx + 书名作者信息
+   ↓
+③ 登记信息（get_metadata）
+   从包里抄下：书名、作者、简介 → 存入 books 表（账本第一页）
+   ↓
+④ 搬运图片（get_items）
+   把包里的图片一张张另存到 static/images/3/（3=书的编号）
+   并记一张"新旧地址对照表"：
+      包内旧地址 images/1.jpg  →  网址 /static/images/3/0.jpg
+   ↓
+⑤ 读目录（parse_epub_nav）
+   目录文件说：第1章在 ch1.xhtml、第2章在 ch2.xhtml……
+   → 决定了章节的显示顺序
+   ↓
+⑥ 洗正文（clean_html）
+   每章网页洗三件事：
+   - 删掉 <script>/<style>（电子书自带的脚本不安全）
+   - 按对照表把图片旧地址换成新网址（先换长地址再换短地址防止替换串味）
+   - 清掉残留的 ../ 前缀（否则浏览器找不到图）
+   ↓
+⑦ 入库（INSERT INTO chapters）
+   一章一行写进数据库，最后 commit（落账）
+   ↓
+⑧ 回执
+   返回 {"status":"ok","book_id":3} → 浏览器刷新书架，新书出现
+
+   三层防护思想，逐层看：
+
+第 1 层：输入校验（挡在门口，不进后厨）
+  
+app.py:133	if not os.path.exists(filepath): return None	文件不存在直接退
+app.py:388-392	检查 request.files + 扩展名白名单，返回 400	不信任浏览器传来的任何数据
+app.py:415-418	文件夹不存在返回 400	同上
+app.py:397-403	重名自动加 _1 序号	防覆盖已有文件
+
+第 2 层：过程防护（try 包住每个易碎环节）
+
+app.py:177-194	逐张图片单独 try	一张坏图只损失一张，不毁整本书
+app.py:155-160	封面提取 try/pass	没封面的书显示占位图
+app.py:108-117	目录第一路 try + print	目录坏了书还能读，只是没目录
+app.py:118-127	ncx 兜底 try/pass	两路解析互为备份
+app.py:477-480	删源文件 try/pass	文件被占用删不掉时，数据库记录已删完，不让响应失败
+
+第 3 层：事务兜底（大 try + rollback，最重要的一个）
+app.py:144-263 把整个导入流程包在一个大 try 里：
+try:
+    ...解析、导图、写章节（几十行）...
+    conn.commit()          # ← 全部成功才"落账"
+    return book_id
+except Exception as e:
+    traceback.print_exc()  # 打印完整错误堆栈，方便排查
+    conn.rollback()        # ← 任何一步失败：撤销本次全部未提交改动
+    return None            #   数据库里绝不会留下"导入一半"的脏数据
+finally:
+    conn.close()           # ← 无论成败都关闭连接，防资源泄漏
+给新人的一句话：commit/rollback 就像转账——钱从 A 扣了但没到 B 账上，银行会把整笔交易撤销，绝不让你“扣了钱没到账”。配合 app.py:139-143 的幂等设计（重复导入先删旧记录），保证了“数据库永远干净”。
+
+表格
+Flask 每次解析 EPUB 时，定位资源靠的是固定入口链，不是直接扫描目录：
+container.xml → OPF(manifest+spine) → NCX 目录 → 章节XHTML → 浏览器再自动请求 CSS
+
+你的原话	修正
+“服务器打开了电脑的浏览器”	是我（开发者）打开浏览器访问 localhost，服务器只是监听端口等待请求
+“本机服务的服务器就是自己”	✅ 对，通过 127.0.0.1 回环地址自己请求自己
+“通过 route 重写请求”	route 是路由表匹配分发，不是改写请求
+“每点击一次进行一次请求”	✅ 完全正确，且打开一页其实是 HTML+CSS+图片的一串请求
+“xhtml 从 epub 定位根标签、命名空间、加载 css”	顺序是：container.xml → OPF(manifest+spine) → NCX 目录 → 章节XHTML → 浏览器再自动请求 CSS
+🎯 一句话总结
+浏览器每点击一次 = 发起一到多个 HTTP 请求；Flask 按“路由表”认领请求、按“container→OPF→spine”这条固定链条从 EPUB 里取数据；命名空间是解析 XML 时的“查表暗号”，CSS/图片则由浏览器解析 HTML 后自动追加请求——整条链路环环相扣。
